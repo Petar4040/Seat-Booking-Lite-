@@ -1,4 +1,5 @@
-//Booking Service
+//// Booking Service
+//// Week 2: seat booking with row locking and duplicate request protection
 
 const express = require('express');
 const { Pool } = require('pg');
@@ -115,6 +116,70 @@ app.post('/seats', auth('Admin'), wrap(async (req, res) => {
   } catch (e) {
     if (e.code === '23505') return res.status(409).json({ error: 'Seat label already exists' });
     throw e;
+  }
+}));
+
+app.get('/bookings', auth(), wrap(async (req, res) => {
+  const { rows } = req.user.role === 'Admin'
+    ? await pool.query('SELECT * FROM bookings ORDER BY id')
+    : await pool.query('SELECT * FROM bookings WHERE user_id = $1 ORDER BY id', [req.user.id]);
+  res.json(rows);
+}));
+
+// Returns the booking already stored for the duplicate request answer
+async function duplicateResponse(key, userId, res) {
+  const { rows } = await pool.query('SELECT * FROM bookings WHERE idempotency_key = $1', [key]);
+  if (!rows[0] || rows[0].user_id !== userId) {
+    return res.status(409).json({ error: 'Idempotency-Key already used' });
+  }
+  return res.status(200).json({ ...rows[0], duplicate: true });
+}
+
+// Book a seat
+app.post('/book', auth(), wrap(async (req, res) => {
+  const key = req.headers['idempotency-key'];
+  const seatId = parseInt(req.body.seatId, 10);
+  if (!key) return res.status(400).json({ error: 'Idempotency-Key header required' });
+  if (!seatId) return res.status(400).json({ error: 'seatId required' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // duplicate request: this request was already processed -> return the same booking, create nothing.
+    const existing = await client.query('SELECT 1 FROM bookings WHERE idempotency_key = $1', [key]);
+    if (existing.rows.length) {
+      await client.query('ROLLBACK');
+      return duplicateResponse(key, req.user.id, res);
+    }
+
+    // RACE CONDITION PREVENTION: FOR UPDATE locks the seat row. A second request for the
+    // same seat waits here until we commit, then sees status RESERVED and gets rejected.
+    const seat = await client.query('SELECT * FROM seats WHERE id = $1 FOR UPDATE', [seatId]);
+    if (!seat.rows[0]) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Seat not found' });
+    }
+    if (seat.rows[0].status !== 'AVAILABLE') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `Seat is ${seat.rows[0].status}` });
+    }
+
+    await client.query("UPDATE seats SET status = 'RESERVED' WHERE id = $1", [seatId]);
+    const booking = await client.query(
+      "INSERT INTO bookings (seat_id, user_id, status, idempotency_key) VALUES ($1, $2, 'PENDING', $3) RETURNING *",
+      [seatId, req.user.id, key]
+    );
+
+    await client.query('COMMIT');
+    res.status(201).json(booking.rows[0]);
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    // Two identical requests at the exact same moment: the UNIQUE key stops the second one.
+    if (e.code === '23505') return duplicateResponse(key, req.user.id, res);
+    throw e;
+  } finally {
+    client.release();
   }
 }));
 
